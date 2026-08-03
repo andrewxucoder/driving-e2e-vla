@@ -1,0 +1,13 @@
+torch>=2.1
+numpy>=1.24
+
+[dev]
+pytest>=7.0
+ruff>=0.1
+
+[nuplan]
+nuplan-devkit
+
+[vision]
+transformers>=4.40
+pillow>=10.0

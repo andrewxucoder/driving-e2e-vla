@@ -1,0 +1,247 @@
+Metadata-Version: 2.4
+Name: driving-e2e-vla
+Version: 0.1.0
+Summary: Navigation-conditioned end-to-end driving VLA (local policy prototype)
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: torch>=2.1
+Requires-Dist: numpy>=1.24
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+Requires-Dist: ruff>=0.1; extra == "dev"
+Provides-Extra: nuplan
+Requires-Dist: nuplan-devkit; extra == "nuplan"
+Provides-Extra: vision
+Requires-Dist: transformers>=4.40; extra == "vision"
+Requires-Dist: pillow>=10.0; extra == "vision"
+
+# driving-e2e-vla
+
+> 导航条件化的**端到端驾驶 VLA**(Vision-Language-Action)局部策略原型:感知 + ego state + **轻量高层导航指令** → 未来轨迹。一个条件化 VLA 主干,**latent reasoning** 在隐空间整合上下文,可切换的动作头(regression / flow-matching / 离散 action token)并行输出轨迹,外挂**确定性安全卫士**兜底。整套在一台笔记本(CPU/MPS)上**分钟级**端到端跑通,零外部数据。
+
+## TL;DR — 是什么 / 不是什么
+
+**是**:一个让你快速搭起并对比"导航指令 → 轨迹"端到端策略想法的研究框架——三类动作表示公平对比、latent reasoning 主干、安全卫士与闭环代理评测,全部用统一的 `DrivingSample` 契约串起来。合成数据即可跑通,nuPlan/NAVSIM 通过同一契约接入。
+
+**不是**:不是完整自动驾驶系统;**不做超视距导航**(SD↔感知拓扑对齐、几百米战略变道规划)——那是地图/感知融合子系统,刻意划在范围外(见 § Scope)。导航在这里是**高层指令条件**(follow_lane / turn_* / lane_change_* / take_exit / decelerate),不是端到端拓扑推理。
+
+## 真实数据:AutoVLA on nuPlan(实测)
+
+`scripts/train_autovla_nuplan.py` 在**真实 nuPlan**(90k train / 10k val,非合成)上训练一个 **AutoVLA 风格**(Zhou et al., NeurIPS 2025 配方)的自回归模型:单一自回归模型,以 ego state + history + **自然语言导航指令**为条件,把未来轨迹**离散成 action token** 自回归生成,next-token SFT。
+
+| 设置 | 值 |
+| --- | --- |
+| 数据 | **真实 nuPlan**,90k train / 10k val |
+| 输入 | ego state + history + 自然语言指令(106 词表)+ 4-way command |
+| 动作表示 | 轨迹 → 2D delta action token(24×20=480 词表),自回归解码 30 步 |
+| 训练 | next-token SFT,CE 1.40 → 0.73(4 epoch) |
+| **开环 val(真实数据)** | **ADE = 1.26 m · FDE = 2.72 m(n=10000)** |
+
+这是**真实数据上的开环规划指标**。在此基础上,真实模型还做了三件对标 AutoVLA 的事(全部实测,见下文):**慢思考 CoT**(推理-再-动作)、**SFT→GRPO RFT**(同一模型)、**NAVSIM 式 PDM 真闭环**。再下面 §结果 的三动作头对比、latent reasoning、合成闭环 RL 是合成环境里的架构探索,与此互补。
+
+## 视觉流:AutoVLA on 真实 NAVSIM 相机(消融实测)
+
+补上 AutoVLA 配方里相对本仓库最大的缺口——**真实多摄视觉流**。`scripts/build_navsim_cache.py` 从**真实 NAVSIM(OpenScene)mini 日志**抽取 ego state + 历史 + 未来轨迹(0.5s×8=4s,ego 系)+ 4-way `driving_command`,把前视相机 `CAM_F0` 用**冻结视觉编码器**编成一个 token 接进同一个 AutoVLA 自回归模型,在**同数据同种子**下训练「有视觉 / 无视觉」做受控消融。编码器可选:
+
+- **DINOv2-base**(`--encoder dinov2`,768-d CLS,快);
+- **Qwen3-VL-2B**(`--encoder qwen3vl`,把**图像 + 导航指令早融合**过 2B、取末层 hidden 均值 2048-d——真·VLM-as-encoder)。
+
+| 设置(编码器 / train 规模) | CE(首→末) | 开环 ADE ↓ | 开环 FDE ↓ |
+| --- | --- | --- | --- |
+| 无视觉(13k) | 2.94 → 1.00 | **1.28** | **2.95** |
+| + DINOv2 视觉 token(13k) | 2.91 → 0.97 | 1.33 | 2.98 |
+| 无视觉(4k) | 4.00 → 1.41 | **1.59** | **3.50** |
+| + Qwen3-VL 视觉 token(4k) | 4.00 → 1.35 | 1.67 | 3.66 |
+
+> **诚实结论(重要)**:在 NAVSIM **mini**(仅 52 个训练 log)上,冻结视觉 token **没有改善开环 ADE**——它**降低了训练 CE 却抬高了 val ADE**,即在少数场景上**过拟合**而非泛化。**换更强的编码器并不能解决**:DINOv2(768d)与 **Qwen3-VL-2B(2048d,图文早融合)**呈现**完全相同的过拟合签名**(train CE 更低、val ADE 更差),证明瓶颈是**场景多样性、不是编码器**。逐步收紧视觉分支容量(原始 768-d → +LayerNorm/dropout+更多数据 → +低秩 bottleneck)时,DINOv2 劣化从 **-35% → -22% → -4%** 单调收敛到几乎打平,亦印证「该 token 主要贡献过拟合」。根因:(1)4s 开环 ADE 由 **ego 运动学主导**,视觉价值(对前车/弯道反应)占比小;(2)mini 仅 ~52 个场景,视觉特征更像在编码**场景身份**。**让视觉真正增益的条件**=闭环/reactive 评测(感知价值远大于开环 ADE)、全量 NAVSIM 场景多样性、或加**辅助感知监督**(占据/前车距离)。视觉链路已端到端打通(真实相机[+指令] → DINOv2 / Qwen3-VL → token → 自回归轨迹),消融是一个被充分刻画的负/中性结果。(Qwen3-VL 缓存因 2B 编码成本用了较小的 4k 规模,故与 DINOv2 行不严格同规模对比;两者**结论一致**。真·VLM-as-policy + LoRA 见 Roadmap 方案二。)
+
+## 慢思考 CoT:推理-再-动作(实测,对标 AutoVLA 核心)
+
+AutoVLA 的核心是**在单一自回归流里先推理再生成动作**。这里让模型在解码 action token *之前*,先吐出一段**结构化 maneuver 计划**(`reason_steps` 个 token = 纵向 减速/保持/加速/停 × 横向 左/直/右,从 GT 轨迹确定性派生),计划与动作共享同一个因果解码器。`scripts/train_autovla_reasoning.py` 在真实 nuPlan 上做「零推理 vs 慢思考」消融:
+
+| 设置 | 开环 ADE ↓ | FDE ↓ | maneuver 准确率 |
+| --- | --- | --- | --- |
+| 零推理 | 1.420 | 3.043 | — |
+| **慢思考 CoT** | **1.325**(+6.7%) | **2.822** | **0.822** |
+
+> CoT 给动作解码器一个粗粒度的预期计划,开环 ADE/FDE 都改善;maneuver 准确率 0.822 说明这段"思考"是**有意义的**,不是装饰。(⅓ 数据 / 4 epoch。)
+
+## SFT→RFT 收敛到同一个真实模型:GRPO(实测)
+
+模仿 SFT 与强化 RFT **跑在同一个 AutoVLA 模型上**(不再是合成头)。从 SFT 策略出发,对每个场景**采样一组 action-token 轨迹**,以 `-ADE`(progress/accuracy)`-jerk`(comfort)`-collision`(safety,用真实 NAVSIM agent)打分,用**组内相对 advantage(GRPO)** + KL 锚定更新。`scripts/rft_autovla_nuplan.py`(nuPlan):
+
+| 阶段 | 开环 ADE ↓ | FDE ↓ | jerk(舒适)↓ |
+| --- | --- | --- | --- |
+| SFT | 1.420 | 3.043 | 0.006 |
+| **+GRPO RFT** | **1.359**(+4.3%) | **2.856** | **0.001**(+89%) |
+
+> 多目标 reward 下,GRPO 在同一模型上**同时改善了精度(ADE/FDE)与舒适(jerk)**——正是模仿学习不直接优化的目标。
+
+## 真闭环:NAVSIM PDM-score(实测,对标硬指标)
+
+把开环 ADE/FDE 升级成 **NAVSIM 式 PDM 分数**:非反应式地"执行"4s 计划、对照**真实 logged agents** 聚合 `no-collision(NC) · TTC · ego-progress(EP) · comfort(Comf)`。`scripts/navsim_pdm_eval.py`:
+
+| 阶段 | 开环 ADE | **PDMS** | NC | TTC | EP | Comf |
+| --- | --- | --- | --- | --- | --- | --- |
+| SFT | 1.349 | **0.891** | 0.950 | 0.895 | 0.899 | 1.000 |
+| +GRPO RFT | 1.410 | **0.895** | 0.945 | 0.892 | 0.917 | 1.000 |
+
+> PDMS 是严肃 E2E 工作的硬指标,开环 ADE 只是它的代理。SFT 已达 PDMS≈0.89(可分解为 NC/TTC/EP/Comf);带碰撞惩罚的 RFT 在 mini 上**仅微调 PDMS(+0.4%,主要来自 EP)**——因为 PDM 已高、碰撞稀少使安全 reward 信号弱;诚实记录,不做过度调参。**说明**:省略了官方 DAC/DDC(可行驶域)两项(需地图栅格);碰撞用 ego 朝向系下的膨胀有向框近似——是**离线 proxy**,非官方 devkit 仿真。
+
+## Notebooks:`notebook_v2`(深度教程 + 证据链)
+
+读完 `notebooks/notebook_v2/` 这 8 本(每本一个主题)= **理解整个项目 + 真跑通全链路**。区别于一般"看板"式 notebook:每本都**真实运行**小而完整的流程、用 `inspect.getsource` **展示真实源码内部**(tokenizer/maneuver 派生/GRPO advantage/PDM 打分),完整规模的头条数作为 *full-run 参考* 并列标注;输出**内联写回 `.ipynb`**,打开即见表格与图。
+
+```bash
+python notebooks/build_v2_notebooks.py     # 生成 notebook_v2/*.ipynb
+python notebooks/run_v2_chain.py           # 真 kernel 执行并写回内联输出(FAST=1 更快)
+```
+
+| notebook | 主题 | 简历 |
+| --- | --- | --- |
+| `00_overview_and_setup` | 项目全景 + AutoVLA 配方 + 架构图 + smoke test | 入口 |
+| `01_data_and_action_tokenization` | 数据契约 + ego 系 + 导航条件化 + **tokenizer 源码级拆解** + mode averaging | (b)(c) |
+| `02_autovla_model_and_sft` | 架构走读(context→memory→AR)+ 真训 + 开环 ADE/FDE + pred-vs-GT | (a)(b) |
+| `03_slow_thinking_cot` | maneuver 派生源码 + 推理-再-动作消融 + maneuver acc | (a) |
+| `04_grpo_rft` | reward 源码 + GRPO advantage/KL + SFT→RFT(ADE/jerk) | (d) |
+| `05_vision_early_fusion` | 视觉 token 接线 + DINOv2/Qwen3-VL + **诚实负结果(过拟合签名)** | (a) |
+| `06_navsim_closed_loop_pdm` | `pdm_score` 源码 + NC/TTC/EP/Comf + 闭环 PDMS | (d) |
+| `07_capstone_resume_and_roadmap` | 结果→简历 (a)-(d) 映射 + roadmap(Qwen3-VL LoRA Phase 2) | 收口 |
+
+护栏内建:真/合成、开环/闭环数字分区;视觉不写"提升";PDM 标注离线 proxy;Phase1 不写"端到端"。
+(早先的 `notebook_v3` 薄壳-seed 版仍保留,但 **`notebook_v2` 为主入口**。)
+
+## Scope / Out of scope(范围边界)
+
+| 在范围内 | 范围外(roadmap) |
+| --- | --- |
+| 局部、视距内的感知→动作策略 | 超视距 SD↔感知**拓扑对齐** |
+| 导航作为**轻量高层指令**条件 + command-following 评测 | 几百米**战略变道**规划、错过出口规划 |
+| 合成数据端到端;nuPlan 接入点 | 真闭环 reactive simulator(NAVSIM/nuPlan 接入) |
+| SFT 模仿学习 | 闭环 RL 精调、云端→车端蒸馏 |
+
+> 为何这样切:超视距子系统的难点在拓扑对齐,属于地图/感知融合团队的活,且在公开 mini 数据上最难做真。把它划出去,换来一个**真能跑通、能出数、可深挖**的局部 VLA——主流 VLA 研发(AutoVLA / VLA-R / OpenDriveVLA)正是"局部 policy + 轻量导航条件"。
+
+## 设计一览
+
+```
+多摄/BEV(原型: state 矢量) + ego + 短历史 + route 提示 + 导航指令 token
+        │ early-fusion 统一 token 序列
+        ▼
+  [latent reasoning tokens] + context ──► Transformer 主干(可 recurrent-depth 循环)
+        │ 隐空间整合多跳信息(不解码文字)
+        ▼
+  动作头(并行,无自回归):regression │ flow-matching │ 离散 action token
+        │ 未来 N 步 (x, y, ψ)
+        ▼
+  确定性安全卫士:碰撞 / off-road / 超速校验 → 违规则降级到保守刹车轨迹
+        ▼
+  控制(原型: 评测)
+```
+
+## 结果(合成数据,`scripts/demo.py`,12 epoch,CPU)
+
+三类动作头共享同一主干公平对比。数字来自命令条件化合成数据,**作证据不作 leaderboard**:
+
+| 动作头 | train loss(首→末) | ADE ↓ | FDE ↓ | command-following ↑ |
+| --- | --- | --- | --- | --- |
+| regression | 139.0 → 1.00 | **1.20** | **2.23** | 85.2% |
+| flow-matching | 99.0 → 2.18 | 1.54 | 2.96 | 84.4% |
+| action-token | 1.97 → 0.52 | 1.39 | 2.33 | **87.1%** |
+
+- **三头都学到了** command→轨迹映射(loss 大幅下降,command-following 84–87%)。
+- **离散 action token** 的 command-following 最高(87.1%)——印证"离散表示利于多模态决策、不被回归平均掉"。
+- 安全卫士在约 28–34% 的预测上触发降级(reactive collision proxy,见下),验证兜底链路工作。
+
+> **诚实边界**:数据是合成的(命令条件化、非 agent-aware),所以开环的 reactive collision rate 是几何代理,衡量安全卫士触发情况;ADE/FDE/command-following 才是开环的有效信号。
+
+### 闭环 RL 精调(`scripts/train_rl.py`)
+
+在 reactive 闭环环境里**每步重规划**滚动短 episode,用 REINFORCE 以闭环 reward(安全 + 舒适 + progress + command-following)对 action-token 策略做精调,KL 锚定 SFT 策略防 reward-hacking。闭环指标 SFT → SFT+RL(512 val,CPU):
+
+| 阶段 | 闭环 return ↑ | 闭环 collision ↓ | 闭环 command-following ↑ |
+| --- | --- | --- | --- |
+| SFT | 5.28 | 23.1% | 93.2% |
+| **SFT + 闭环 RL** | **5.50** | **22.3%** | **95.5%** |
+
+闭环 RL 在开环模仿之上进一步提升闭环 command-following 并降低 collision——正是"开环模仿学不到、闭环 RL 才能修"的误差累积部分。
+
+## Quick Start
+
+```bash
+pip install -e ".[dev]"
+
+# 真实数据:AutoVLA 风格自回归模型,训练并报告真实 nuPlan 开环 ADE/FDE
+python scripts/train_autovla_nuplan.py --device mps --epochs 4
+
+# 慢思考 CoT 消融(对标 AutoVLA 核心:推理-再-动作)
+python scripts/train_autovla_reasoning.py --device mps --epochs 4
+
+# SFT -> GRPO RFT,同一个真实模型,打印 before/after ADE/FDE/jerk
+python scripts/rft_autovla_nuplan.py --device mps --epochs 4 --rft-iters 60
+
+# 真实 NAVSIM 相机 + agents:构建缓存(含视觉特征 + logged agents)
+pip install -e ".[vision]"
+python scripts/build_navsim_cache.py --per-log 250 --device mps                    # DINOv2(默认)
+python scripts/build_navsim_cache.py --per-log 80 --device mps --encoder qwen3vl   # Qwen3-VL backbone
+python scripts/train_navsim_vision.py --device mps --epochs 10                     # 有/无视觉消融
+python scripts/train_navsim_vision.py --device mps --data-dir data/navsim_qwen     # 同上,Qwen3-VL 特征
+python scripts/navsim_pdm_eval.py --device mps --epochs 10                         # 真闭环 PDM-score
+
+# 合成环境 demo:三个动作头 train → eval → 安全卫士 → reactive rollout
+python scripts/demo.py --device cpu --epochs 12
+
+# SFT -> 闭环 RL 精调(合成环境),打印 before/after 闭环指标
+python scripts/train_rl.py --device cpu --sft-epochs 12 --rl-iters 80
+
+# 测试(36 passed, ruff clean)
+pytest -q && ruff check src tests scripts
+```
+
+## 三类动作表示(核心设计选择)
+
+| 头 | 机制 | 取舍 |
+| --- | --- | --- |
+| `regression` | 直接回归 N 步轨迹 | 简单稳,但会把多模态未来**平均**成"骑线" |
+| `flow` | rectified-flow 速度场 + 少步 Euler 采样 | 建模多模态,需更多 compute |
+| `action_token` | 逐步 delta 离散成 bin,**并行**预测整条 horizon | 表多模态决策、延迟低;受 bin 分辨率限制 |
+
+## Latent reasoning 与安全边界
+
+- **Latent reasoning**:主干用一组可学习 latent token 在连续空间整合上下文,动作头从中并行读出结构化轨迹——**推理在隐空间、不自回归解码文字**,规避显式 CoT 的延迟。`reasoning_steps>1` 走 recurrent-depth 循环,按需伸缩推理深度。
+- **安全卫士**:VLA **不掌握最终安全裁决权**。每条预测轨迹经确定性的碰撞/off-road/超速校验,违规即替换为保守刹车轨迹(`policy.py` + `safety/guardian.py`)。
+
+## 项目结构
+
+```text
+src/driving_e2e_vla/
+├── config.py          # 统一配置(维度刻意小,分钟级可跑)
+├── data/              # DrivingSample 契约 · 合成数据 · nuPlan 接入点(stub)
+├── tokenizers/        # 高层导航指令词表(全部导航接口在此)
+├── models/
+│   ├── encoders.py    # early-fusion context encoder
+│   ├── backbone.py    # latent-reasoning Transformer(+ recurrent-depth)
+│   ├── heads/         # regression · flow · action_token
+│   ├── vla.py         # 组装:encoder → backbone → head(合成环境)
+│   └── autovla.py     # AutoVLA 自回归模型(真实 nuPlan/NAVSIM):action tokenizer + 指令编码 + 可选 DINOv2 视觉 token + 慢思考 maneuver CoT + GRPO 采样/logprob
+├── data/nuplan_real.py   # 真实 nuPlan(nuplan_v2)加载 + 指令词表
+├── data/navsim_real.py   # 真实 NAVSIM 加载(含冻结 DINOv2 视觉特征 + logged agents)
+├── envs/reactive_env.py  # 批量 reactive 闭环环境(每步重规划)
+├── training/             # sft.py · rl.py(合成闭环 RL)· autovla_sft.py(真实 next-token SFT)· autovla_grpo.py(真实模型 GRPO RFT)
+├── evaluation/           # ADE/FDE · command-following · autovla_eval(开环)· pdm.py(NAVSIM 式闭环 PDM-score)
+├── safety/guardian.py    # 确定性安全卫士 + 刹车 fallback
+└── policy.py             # 推理:obs+nav → 安全校验后的轨迹
+
+scripts/   # 真实数据: train_autovla_nuplan · train_autovla_reasoning(CoT) · rft_autovla_nuplan(GRPO) · build_navsim_cache · train_navsim_vision(视觉消融) · navsim_pdm_eval(闭环PDM) | 合成: demo · train_sft · train_rl
+notebooks/ # notebook_v2(主:深度教程+证据链, build_v2_notebooks · run_v2_chain) · notebook_v3(薄壳-seed 版)
+tests/     # 36 passed
+```
+
+## Roadmap
+
+- ✅ **感知**:真实 NAVSIM 相机 + 冻结视觉 token(§视觉流),编码器可选 **DINOv2(768d)** 或 **Qwen3-VL-2B(2048d,图像+指令早融合)**。下一步:单帧前视 → 多摄/多帧 + 辅助感知监督(占据/前车距离),让视觉在开环也产生增益。
+- ☐ **真·VLM-as-policy(Qwen3-VL + LoRA,Phase 2)**:把 action token 加进 Qwen3-VL-2B 词表,LoRA 微调 2B,约束解码直接生成 action token——AutoVLA 的完整形态(VLM 即策略)。需 resize embedding(+640 action tok)+ 梯度检查点 + 把 CoT/GRPO/PDM 重新接到 HF logits;实质需 GPU,Mac 上仅 demo 级。当前冻结-backbone 版是它的轻量前身。
+- ✅ **慢思考 CoT**:推理-再-动作的 maneuver 计划(§慢思考 CoT)。下一步:fast/slow 自适应推理 + 自由文本 CoT。
+- ✅ **SFT→RFT 同模型**:真实 AutoVLA 上的 GRPO(§SFT→RFT)。下一步:reward 引入 PDM 子项做闭环对齐;扩到全量 NAVSIM。
+- ✅ **真闭环指标**:NAVSIM 式 PDM-score(§真闭环)。下一步:补官方 DAC/DDC(地图栅格)、接 NAVSIM devkit 仿真做官方 PDMS。
+- ☐ **动作表示**:action-token 偏好对齐(DPO)与自回归解码延迟剖析。
